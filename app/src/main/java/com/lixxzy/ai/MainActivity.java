@@ -12,6 +12,18 @@ import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
+import android.util.Base64;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.util.List;
+import java.util.concurrent.Executors;
 import android.view.ViewGroup;
 
 import androidx.biometric.BiometricManager;
@@ -55,8 +67,8 @@ public class MainActivity extends FragmentActivity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String host = uri.getHost();
-                if (host != null && (host.equals("lixxzy-ai.netlify.app")
-                        || host.endsWith(".lixxzy-ai.netlify.app"))) {
+                if (host != null && ((host.equals("lixxzy-ai.netlify.app") || host.equals("lixxzy-ai.web.id")
+                        || host.equals("lixxzy-ai.web.id")))) {
                     return false;
                 }
                 // Keep non-HTTPS and external destinations out of the trusted WebView.
@@ -72,8 +84,8 @@ public class MainActivity extends FragmentActivity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 Uri uri = Uri.parse(url);
                 String host = uri.getHost();
-                return host == null || !(host.equals("lixxzy-ai.netlify.app")
-                        || host.endsWith(".lixxzy-ai.netlify.app"));
+                return host == null || !((host.equals("lixxzy-ai.netlify.app") || host.equals("lixxzy-ai.web.id")
+                        || host.equals("lixxzy-ai.web.id")));
             }
         });
 
@@ -139,6 +151,131 @@ public class MainActivity extends FragmentActivity {
         @JavascriptInterface
         public void requestBiometric() {
             runOnUiThread(MainActivity.this::showBiometricPrompt);
+        }
+
+        /**
+         * Returns launchable installed apps to a named JavaScript callback.
+         * The reported size is the installed APK file(s), not app data/cache.
+         * Example: LixxzyAndroid.getInstalledApps('onLixxzyAppsLoaded')
+         */
+        /**
+         * Shows an in-app consent prompt, then scans launchable apps.
+         * Android does not show a runtime permission dialog for this scoped launcher query.
+         * Progress is based on the number of apps actually processed.
+         */
+        @JavascriptInterface
+        public void loadInstalledApps(String callbackName, String progressCallbackName) {
+            if (!isValidJsName(callbackName) || !isValidJsName(progressCallbackName)) return;
+            runOnUiThread(() -> new android.app.AlertDialog.Builder(MainActivity.this)
+                    .setTitle("Akses Tools App")
+                    .setMessage("Lixxzy AI akan membaca nama, ikon, dan ukuran file APK aplikasi yang memiliki ikon peluncur di perangkat ini. Data hanya ditampilkan di halaman Tools App.")
+                    .setNegativeButton("BATAL", (dialog, which) -> {
+                        dispatchAppsProgress(progressCallbackName, 0, "Akses dibatalkan");
+                    })
+                    .setPositiveButton("IZINKAN", (dialog, which) ->
+                            scanInstalledApps(callbackName, progressCallbackName))
+                    .setCancelable(true)
+                    .show());
+        }
+
+        @JavascriptInterface
+        public void getInstalledApps(String callbackName) {
+            if (!isValidJsName(callbackName)) return;
+            scanInstalledApps(callbackName, null);
+        }
+
+        private boolean isValidJsName(String name) {
+            return name != null && name.matches("[A-Za-z_$][A-Za-z0-9_$]*");
+        }
+
+        private void scanInstalledApps(String callbackName, String progressCallbackName) {
+            Executors.newSingleThreadExecutor().execute(() -> {
+                JSONArray apps = new JSONArray();
+                PackageManager pm = getPackageManager();
+                Intent launcherIntent = new Intent(Intent.ACTION_MAIN, null);
+                launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
+                List<android.content.pm.ResolveInfo> resolved =
+                        pm.queryIntentActivities(launcherIntent, 0);
+                int total = Math.max(1, resolved.size());
+                int processed = 0;
+                if (progressCallbackName != null) {
+                    dispatchAppsProgress(progressCallbackName, 1, "Menyiapkan daftar aplikasi…");
+                }
+
+                for (android.content.pm.ResolveInfo item : resolved) {
+                    try {
+                        ApplicationInfo appInfo = item.activityInfo.applicationInfo;
+                        String packageName = appInfo.packageName;
+                        if (!getPackageName().equals(packageName)) {
+                            JSONObject app = new JSONObject();
+                            app.put("name", item.loadLabel(pm).toString());
+                            app.put("packageName", packageName);
+                            app.put("apkSizeBytes", getApkFileSize(appInfo));
+                            app.put("icon", drawableToDataUri(item.loadIcon(pm)));
+                            apps.put(app);
+                        }
+                    } catch (Exception ignored) { }
+                    processed++;
+                    if (progressCallbackName != null) {
+                        int percent = Math.min(99, Math.max(1, (processed * 99) / total));
+                        dispatchAppsProgress(progressCallbackName, percent,
+                                "Memuat aplikasi " + processed + " dari " + resolved.size());
+                    }
+                }
+
+                runOnUiThread(() -> {
+                    if (webView == null) return;
+                    String payload = apps.toString();
+                    webView.evaluateJavascript(
+                            "if(typeof window." + callbackName + "==='function'){" +
+                            "window." + callbackName + "(" + JSONObject.quote(payload) + ");}",
+                            null
+                    );
+                    if (progressCallbackName != null) {
+                        dispatchAppsProgress(progressCallbackName, 100, "Selesai");
+                    }
+                });
+            });
+        }
+
+        private void dispatchAppsProgress(String callbackName, int percent, String message) {
+            if (callbackName == null) return;
+            runOnUiThread(() -> {
+                if (webView == null) return;
+                String safeMessage = JSONObject.quote(message == null ? "" : message);
+                webView.evaluateJavascript(
+                        "if(typeof window." + callbackName + "==='function'){" +
+                        "window." + callbackName + "(" + percent + "," + safeMessage + ");}",
+                        null
+                );
+            });
+        }
+
+        private long getApkFileSize(ApplicationInfo info) {
+            long total = 0L;
+            if (info.sourceDir != null) total += new File(info.sourceDir).length();
+            if (info.splitSourceDirs != null) {
+                for (String path : info.splitSourceDirs) {
+                    if (path != null) total += new File(path).length();
+                }
+            }
+            return total;
+        }
+
+        private String drawableToDataUri(Drawable drawable) {
+            int width = Math.max(1, drawable.getIntrinsicWidth());
+            int height = Math.max(1, drawable.getIntrinsicHeight());
+            width = Math.min(width, 144);
+            height = Math.min(height, 144);
+            Bitmap bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+            Canvas canvas = new Canvas(bitmap);
+            drawable.setBounds(0, 0, width, height);
+            drawable.draw(canvas);
+            ByteArrayOutputStream output = new ByteArrayOutputStream();
+            bitmap.compress(Bitmap.CompressFormat.PNG, 90, output);
+            bitmap.recycle();
+            return "data:image/png;base64," +
+                    Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP);
         }
     }
 
@@ -264,4 +401,5 @@ public class MainActivity extends FragmentActivity {
         super.onDestroy();
     }
             }
-                                                                
+
+                                             
