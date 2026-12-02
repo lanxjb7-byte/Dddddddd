@@ -1,5 +1,6 @@
 package com.lixxzy.ai;
 
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Build;
@@ -67,8 +68,8 @@ public class MainActivity extends FragmentActivity {
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 Uri uri = request.getUrl();
                 String host = uri.getHost();
-                if (host != null && ((host.equals("lixxzy-ai.netlify.app") || host.equals("lixxzy-ai.web.id")
-                        || host.equals("lixxzy-ai.web.id")))) {
+                if (host != null && (host.equals("lixxzy-ai.netlify.app")
+                        || host.endsWith(".lixxzy-ai.netlify.app"))) {
                     return false;
                 }
                 // Keep non-HTTPS and external destinations out of the trusted WebView.
@@ -84,8 +85,8 @@ public class MainActivity extends FragmentActivity {
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 Uri uri = Uri.parse(url);
                 String host = uri.getHost();
-                return host == null || !((host.equals("lixxzy-ai.netlify.app") || host.equals("lixxzy-ai.web.id")
-                        || host.equals("lixxzy-ai.web.id")));
+                return host == null || !(host.equals("lixxzy-ai.netlify.app")
+                        || host.endsWith(".lixxzy-ai.netlify.app"));
             }
         });
 
@@ -159,36 +160,72 @@ public class MainActivity extends FragmentActivity {
          * Example: LixxzyAndroid.getInstalledApps('onLixxzyAppsLoaded')
          */
         /**
-         * Shows an in-app consent prompt, then scans launchable apps.
-         * Android does not show a runtime permission dialog for this scoped launcher query.
-         * Progress is based on the number of apps actually processed.
+         * Shows a one-time in-app disclosure before listing launchable apps.
+         * The choice is saved locally; subsequent Tools App openings scan directly.
          */
         @JavascriptInterface
         public void loadInstalledApps(String callbackName, String progressCallbackName) {
-            if (!isValidJsName(callbackName) || !isValidJsName(progressCallbackName)) return;
-            runOnUiThread(() -> new android.app.AlertDialog.Builder(MainActivity.this)
-                    .setTitle("Akses Tools App")
-                    .setMessage("Lixxzy AI akan membaca nama, ikon, dan ukuran file APK aplikasi yang memiliki ikon peluncur di perangkat ini. Data hanya ditampilkan di halaman Tools App.")
-                    .setNegativeButton("BATAL", (dialog, which) -> {
-                        dispatchAppsProgress(progressCallbackName, 0, "Akses dibatalkan");
-                    })
-                    .setPositiveButton("IZINKAN", (dialog, which) ->
-                            scanInstalledApps(callbackName, progressCallbackName))
-                    .setCancelable(true)
-                    .show());
+            if (!validJsCallback(callbackName) || !validJsCallback(progressCallbackName)) return;
+            runOnUiThread(() -> {
+                boolean approved = getSharedPreferences("lixxzy_tools_app", MODE_PRIVATE)
+                        .getBoolean("app_list_disclosure_accepted", false);
+                if (approved) {
+                    scanInstalledApps(callbackName, progressCallbackName);
+                    return;
+                }
+                new AlertDialog.Builder(MainActivity.this)
+                        .setTitle("Izin Tools App")
+                        .setMessage("LIXXZY AI akan membaca nama, ikon, dan ukuran file APK aplikasi yang memiliki ikon peluncur di perangkat ini. Data diproses di perangkat dan tidak diunggah.")
+                        .setNegativeButton("Nanti", (dialog, which) ->
+                                dispatchToolsCallback(progressCallbackName, 0, "Persetujuan belum diberikan."))
+                        .setPositiveButton("Izinkan", (dialog, which) -> {
+                            getSharedPreferences("lixxzy_tools_app", MODE_PRIVATE).edit()
+                                    .putBoolean("app_list_disclosure_accepted", true).apply();
+                            scanInstalledApps(callbackName, progressCallbackName);
+                        })
+                        .setCancelable(true)
+                        .show();
+            });
+        }
+
+        // Backward-compatible method for older website builds.
+        @JavascriptInterface
+        public void getInstalledApps(String callbackName) {
+            loadInstalledApps(callbackName, "onLixxzyAppsProgress");
         }
 
         @JavascriptInterface
-        public void getInstalledApps(String callbackName) {
-            if (!isValidJsName(callbackName)) return;
-            scanInstalledApps(callbackName, null);
+        public void launchApp(String packageName) {
+            if (packageName == null || packageName.trim().isEmpty()) return;
+            runOnUiThread(() -> {
+                try {
+                    Intent launch = getPackageManager().getLaunchIntentForPackage(packageName);
+                    if (launch == null) {
+                        Toast.makeText(MainActivity.this, "Aplikasi tidak bisa dibuka.", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(launch);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Gagal membuka aplikasi.", Toast.LENGTH_SHORT).show();
+                }
+            });
         }
 
-        private boolean isValidJsName(String name) {
+        private boolean validJsCallback(String name) {
             return name != null && name.matches("[A-Za-z_$][A-Za-z0-9_$]*");
         }
 
+        private void dispatchToolsCallback(String callback, int progress, String message) {
+            if (webView == null) return;
+            String safeMessage = JSONObject.quote(message == null ? "" : message);
+            webView.post(() -> webView.evaluateJavascript(
+                    "if(typeof window." + callback + "==='function')window." + callback +
+                            "(" + progress + "," + safeMessage + ");", null));
+        }
+
         private void scanInstalledApps(String callbackName, String progressCallbackName) {
+            dispatchToolsCallback(progressCallbackName, 1, "Memindai aplikasi…");
             Executors.newSingleThreadExecutor().execute(() -> {
                 JSONArray apps = new JSONArray();
                 PackageManager pm = getPackageManager();
@@ -196,12 +233,9 @@ public class MainActivity extends FragmentActivity {
                 launcherIntent.addCategory(Intent.CATEGORY_LAUNCHER);
                 List<android.content.pm.ResolveInfo> resolved =
                         pm.queryIntentActivities(launcherIntent, 0);
-                int total = Math.max(1, resolved.size());
-                int processed = 0;
-                if (progressCallbackName != null) {
-                    dispatchAppsProgress(progressCallbackName, 1, "Menyiapkan daftar aplikasi…");
-                }
 
+                int total = Math.max(1, resolved.size());
+                int done = 0;
                 for (android.content.pm.ResolveInfo item : resolved) {
                     try {
                         ApplicationInfo appInfo = item.activityInfo.applicationInfo;
@@ -215,39 +249,21 @@ public class MainActivity extends FragmentActivity {
                             apps.put(app);
                         }
                     } catch (Exception ignored) { }
-                    processed++;
-                    if (progressCallbackName != null) {
-                        int percent = Math.min(99, Math.max(1, (processed * 99) / total));
-                        dispatchAppsProgress(progressCallbackName, percent,
-                                "Memuat aplikasi " + processed + " dari " + resolved.size());
-                    }
+                    done++;
+                    final int percent = Math.max(1, Math.min(99, (done * 99) / total));
+                    dispatchToolsCallback(progressCallbackName, percent,
+                            "Memuat aplikasi " + done + " dari " + resolved.size() + "…");
                 }
 
                 runOnUiThread(() -> {
                     if (webView == null) return;
                     String payload = apps.toString();
                     webView.evaluateJavascript(
-                            "if(typeof window." + callbackName + "==='function'){" +
-                            "window." + callbackName + "(" + JSONObject.quote(payload) + ");}",
-                            null
-                    );
-                    if (progressCallbackName != null) {
-                        dispatchAppsProgress(progressCallbackName, 100, "Selesai");
-                    }
+                            "if(typeof window." + callbackName + "==='function')window." +
+                                    callbackName + "(" + JSONObject.quote(payload) + ");", null);
+                    dispatchToolsCallback(progressCallbackName, 100,
+                            "Selesai · " + apps.length() + " aplikasi dimuat.");
                 });
-            });
-        }
-
-        private void dispatchAppsProgress(String callbackName, int percent, String message) {
-            if (callbackName == null) return;
-            runOnUiThread(() -> {
-                if (webView == null) return;
-                String safeMessage = JSONObject.quote(message == null ? "" : message);
-                webView.evaluateJavascript(
-                        "if(typeof window." + callbackName + "==='function'){" +
-                        "window." + callbackName + "(" + percent + "," + safeMessage + ");}",
-                        null
-                );
             });
         }
 
@@ -402,4 +418,4 @@ public class MainActivity extends FragmentActivity {
     }
             }
 
-                                             
+            
